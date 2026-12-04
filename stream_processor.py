@@ -78,8 +78,10 @@ def add_to_window(windows, event):
 
 
 def check_alert(event):
-    """Alert rule: a human edit that adds or removes at least ALERT_BYTES bytes."""
+    """Alert rule: a human edit to an article that adds or removes at least ALERT_BYTES bytes."""
     if event["is_bot"]:
+        return None
+    if event["namespace"] != 0:      # articles only: skip user pages, sandboxes, talk pages
         return None
     change = event["bytes_changed"]
     if change >= ALERT_BYTES:
