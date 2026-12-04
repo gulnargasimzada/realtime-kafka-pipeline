@@ -6,6 +6,10 @@ Reads three tables:
   wiki_minute_stats  - per-minute totals computed by stream_processor.py
   wiki_alerts        - large-edit alerts raised by stream_processor.py
 
+Live vs paused: the pipeline runs on a laptop. When no new edit has arrived for
+LIVE_THRESHOLD_SECONDS, the dashboard shows the last time window before the
+pipeline stopped, so the page is never empty.
+
 Run locally:  streamlit run dashboard.py
 """
 import os
@@ -23,6 +27,7 @@ load_dotenv(override=True)   # .env always wins over variables already set in th
 st.set_page_config(page_title="Live Wikipedia Edits", page_icon="📝", layout="wide")
 
 REFRESH_SECONDS = 5
+LIVE_THRESHOLD_SECONDS = 120   # newest edit older than this -> pipeline is considered paused
 LOCAL_TZ = "America/New_York"
 HUMAN_COLOR = "#2E86AB"
 BOT_COLOR = "#F18F01"
@@ -62,36 +67,42 @@ def query(sql, **params):
 
 
 # ---------- Queries ----------
+# Every time window ends at :anchor. Live: anchor = now. Paused: anchor = newest edit.
+
+ANCHOR_SQL = "SELECT MAX(event_time) AS last_event, now() AS db_now FROM wiki_edits"
 
 KPI_SQL = """
 SELECT COUNT(*)                         AS edits,
        COALESCE(AVG(is_bot::int), 0)    AS bot_share,
        COUNT(DISTINCT wiki)             AS active_wikis
 FROM wiki_edits
-WHERE event_time >= now() - make_interval(mins => :minutes)
+WHERE event_time >  CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND event_time <= CAST(:anchor AS timestamptz)
 """
 
 LATENCY_SQL = """
 SELECT EXTRACT(EPOCH FROM AVG(inserted_at - event_time)) AS latency_s
 FROM wiki_edits
-WHERE inserted_at >= now() - interval '1 minute'
+WHERE event_time > CAST(:anchor AS timestamptz) - interval '1 minute'
+  AND event_time <= CAST(:anchor AS timestamptz)
 """
 
-CURRENT_MINUTE_SQL = """
+LATEST_MINUTE_SQL = """
 SELECT COALESCE(SUM(edit_count), 0) AS edits
 FROM wiki_minute_stats
-WHERE window_start = date_trunc('minute', now())
+WHERE window_start = date_trunc('minute', CAST(:anchor AS timestamptz))
 """
 
 ALERT_COUNT_SQL = """
 SELECT COUNT(*) AS alerts
 FROM wiki_alerts
-WHERE event_time >= now() - make_interval(mins => :minutes)
+WHERE event_time >  CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND event_time <= CAST(:anchor AS timestamptz)
 """
 
 TOTAL_ROWS_SQL = "SELECT COUNT(*) AS total FROM wiki_edits"
 
-# Completed minutes only, so the still-filling current minute does not look like a drop
+# Completed minutes only, so the still-filling latest minute does not look like a drop
 PER_MINUTE_SQL = """
 SELECT window_start,
        SUM(edit_count)    AS edits,
@@ -99,8 +110,8 @@ SELECT window_start,
        SUM(bytes_added)   AS bytes_added,
        SUM(bytes_removed) AS bytes_removed
 FROM wiki_minute_stats
-WHERE window_start >= now() - make_interval(mins => :minutes)
-  AND window_start <  date_trunc('minute', now())
+WHERE window_start >= CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND window_start <  date_trunc('minute', CAST(:anchor AS timestamptz))
 GROUP BY window_start
 ORDER BY window_start
 """
@@ -110,7 +121,8 @@ SELECT wiki,
        SUM(edit_count) AS edits,
        SUM(bot_edits)  AS bot_edits
 FROM wiki_minute_stats
-WHERE window_start >= now() - make_interval(mins => :minutes)
+WHERE window_start >= CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND window_start <= CAST(:anchor AS timestamptz)
 GROUP BY wiki
 ORDER BY edits DESC
 LIMIT 10
@@ -119,14 +131,16 @@ LIMIT 10
 NAMESPACE_SQL = """
 SELECT namespace, COUNT(*) AS edits
 FROM wiki_edits
-WHERE event_time >= now() - make_interval(mins => :minutes)
+WHERE event_time >  CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND event_time <= CAST(:anchor AS timestamptz)
 GROUP BY namespace
 """
 
 ALERTS_SQL = """
 SELECT event_time, wiki, alert_type, bytes_changed, title, user_name
 FROM wiki_alerts
-WHERE event_time >= now() - make_interval(mins => :minutes)
+WHERE event_time >  CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND event_time <= CAST(:anchor AS timestamptz)
 ORDER BY event_time DESC
 LIMIT 20
 """
@@ -175,26 +189,51 @@ with st.sidebar:
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_dashboard(minutes):
-    kpi = query(KPI_SQL, minutes=minutes).iloc[0]
-    latency = query(LATENCY_SQL).iloc[0]["latency_s"]
-    current_minute = int(query(CURRENT_MINUTE_SQL).iloc[0]["edits"])
-    alert_count = int(query(ALERT_COUNT_SQL, minutes=minutes).iloc[0]["alerts"])
+    # ----- Live or paused? -----
+    anchor_row = query(ANCHOR_SQL).iloc[0]
+    if pd.isna(anchor_row["last_event"]):
+        st.info("Waiting for data... make sure the producer, db_consumer and stream_processor are running.")
+        return
+
+    last_event = pd.Timestamp(anchor_row["last_event"])
+    db_now = pd.Timestamp(anchor_row["db_now"])
+    seconds_since_last = (db_now - last_event).total_seconds()
+    is_live = seconds_since_last < LIVE_THRESHOLD_SECONDS
+    anchor = (db_now if is_live else last_event).to_pydatetime()
+
+    if is_live:
+        st.success(f"🟢 **Live**: the pipeline is running. Newest edit arrived "
+                   f"{max(seconds_since_last, 0):.0f} s ago.")
+    else:
+        stopped_at = last_event.tz_convert(LOCAL_TZ).strftime("%b %d, %Y at %H:%M ET")
+        st.warning(
+            f"⏸️ **Pipeline paused.** The producer and consumers run on my laptop, and they "
+            f"stopped on {stopped_at}. Below are the last {minutes} minutes of data before "
+            f"that moment. While the pipeline runs, this page updates live every "
+            f"{REFRESH_SECONDS} seconds."
+        )
+
+    p = {"anchor": anchor, "minutes": minutes}
+    kpi = query(KPI_SQL, **p).iloc[0]
+    latency = query(LATENCY_SQL, anchor=anchor).iloc[0]["latency_s"]
+    latest_minute = int(query(LATEST_MINUTE_SQL, anchor=anchor).iloc[0]["edits"])
+    alert_count = int(query(ALERT_COUNT_SQL, **p).iloc[0]["alerts"])
     total_rows = int(query(TOTAL_ROWS_SQL).iloc[0]["total"])
 
     # ----- Summary numbers -----
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Edits this minute (live)", f"{current_minute:,}",
-              help="From the stream processor's 1-minute window for the current minute")
+    c1.metric("Edits in the latest minute", f"{latest_minute:,}",
+              help="From the stream processor's 1-minute window; grows live while the pipeline runs")
     c2.metric(f"Edits, last {minutes} min", f"{int(kpi['edits']):,}",
               help=f"Across {int(kpi['active_wikis'])} Wikipedias")
     c3.metric("Bot share", f"{kpi['bot_share'] * 100:.1f}%")
     c4.metric(f"Large-edit alerts, last {minutes} min", f"{alert_count:,}")
     c5.metric("Pipeline latency", "—" if pd.isna(latency) else f"{latency:.1f} s",
-              help="Average time from the edit on Wikipedia to the row in our database (last minute)")
+              help="Average time from the edit on Wikipedia to the row in our database")
 
-    per_minute = query(PER_MINUTE_SQL, minutes=minutes)
+    per_minute = query(PER_MINUTE_SQL, **p)
     if per_minute.empty:
-        st.info("Waiting for data... make sure the producer, db_consumer and stream_processor are running.")
+        st.info("Not enough completed minutes yet. Charts appear after the first full minute.")
         return
     per_minute["window_start"] = to_local(per_minute["window_start"])
 
@@ -215,7 +254,7 @@ def live_dashboard(minutes):
 
     with right:
         st.subheader("Top 10 most active Wikipedias")
-        top = query(TOP_WIKIS_SQL, minutes=minutes)
+        top = query(TOP_WIKIS_SQL, **p)
         top = top.assign(Humans=top["edits"] - top["bot_edits"], Bots=top["bot_edits"])
         long = top.melt(id_vars="wiki", value_vars=["Humans", "Bots"],
                         var_name="Editor", value_name="Edits")
@@ -245,7 +284,7 @@ def live_dashboard(minutes):
 
     with right:
         st.subheader("What is being edited")
-        ns = query(NAMESPACE_SQL, minutes=minutes)
+        ns = query(NAMESPACE_SQL, **p)
         ns["Page type"] = ns["namespace"].map(NAMESPACES).fillna("Other")
         ns = ns.groupby("Page type", as_index=False)["edits"].sum().sort_values("edits")
         fig = px.bar(ns, x="edits", y="Page type", orientation="h",
@@ -258,9 +297,9 @@ def live_dashboard(minutes):
     st.subheader("🚨 Live alert feed: human edits of 10,000+ bytes to articles")
     st.caption("Raised by the stream processor. Large removals are often vandalism "
                "(page blanking); a matching large addition right after usually means it was reverted.")
-    alerts = query(ALERTS_SQL, minutes=minutes)
+    alerts = query(ALERTS_SQL, **p)
     if alerts.empty:
-        st.write("No alerts in this time window yet.")
+        st.write("No alerts in this time window.")
     else:
         alerts["Time (ET)"] = to_local(alerts["event_time"]).dt.strftime("%H:%M:%S")
         alerts["Page"] = [page_url(w, t) for w, t in zip(alerts["wiki"], alerts["title"])]
