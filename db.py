@@ -9,7 +9,7 @@ import os
 import psycopg
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)   # .env always wins over variables already set in the terminal
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 

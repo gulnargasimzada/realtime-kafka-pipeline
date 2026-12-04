@@ -18,7 +18,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 
-load_dotenv()
+load_dotenv(override=True)   # .env always wins over variables already set in the terminal
 
 st.set_page_config(page_title="Live Wikipedia Edits", page_icon="📝", layout="wide")
 
