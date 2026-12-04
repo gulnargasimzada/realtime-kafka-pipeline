@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS wiki_edits (
 CREATE INDEX IF NOT EXISTS idx_wiki_edits_event_time ON wiki_edits (event_time);
 CREATE INDEX IF NOT EXISTS idx_wiki_edits_wiki ON wiki_edits (wiki);
 
+CREATE TABLE IF NOT EXISTS wiki_anomalies (
+    window_start   TIMESTAMPTZ NOT NULL,
+    wiki           TEXT NOT NULL,
+    edit_count     INTEGER NOT NULL,
+    expected_edits DOUBLE PRECISION NOT NULL,
+    std_dev        DOUBLE PRECISION NOT NULL,
+    z_score        DOUBLE PRECISION NOT NULL,
+    bot_share      DOUBLE PRECISION NOT NULL,
+    detected_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (window_start, wiki)
+);
+
 CREATE TABLE IF NOT EXISTS wiki_minute_stats (
     window_start  TIMESTAMPTZ NOT NULL,
     wiki          TEXT NOT NULL,

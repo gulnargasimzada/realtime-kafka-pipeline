@@ -151,7 +151,23 @@ FROM wiki_edits
 ORDER BY event_time DESC
 LIMIT 15
 """
+ANOMALIES_SQL = """
+SELECT window_start, wiki, edit_count, expected_edits, std_dev, z_score, bot_share
+FROM wiki_anomalies
+WHERE window_start >= CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND window_start <= CAST(:anchor AS timestamptz)
+ORDER BY window_start DESC, z_score DESC
+LIMIT 30
+"""
 
+WIKI_SERIES_SQL = """
+SELECT window_start, edit_count
+FROM wiki_minute_stats
+WHERE wiki = :wiki
+  AND window_start >= CAST(:anchor AS timestamptz) - make_interval(mins => :minutes)
+  AND window_start <  date_trunc('minute', CAST(:anchor AS timestamptz))
+ORDER BY window_start
+"""
 
 # ---------- Helpers ----------
 
@@ -316,6 +332,49 @@ def live_dashboard(minutes):
                 "Page": st.column_config.LinkColumn("Page", display_text="open ↗"),
             },
         )
+    # ----- Extension B: anomaly detection -----
+    anomaly_minutes = max(minutes, 60)   # anomalies are rare, so look back at least an hour
+    st.subheader("🔍 Anomaly detection: unusual bursts of activity")
+    st.caption(
+        "Sequential model (anomaly_detector.py): for every Wikipedia it learns the normal "
+        "edits per minute from the previous 30 minutes (rolling mean and standard deviation) "
+        f"and flags a minute with a z-score of 3 or more. Showing the last {anomaly_minutes} minutes."
+    )
+    anomalies = query(ANOMALIES_SQL, anchor=anchor, minutes=anomaly_minutes)
+    if anomalies.empty:
+        st.write("No anomalies in this period: every Wikipedia is behaving normally.")
+    else:
+        anomalies["Minute (ET)"] = to_local(anomalies["window_start"])
+        anomalies["Driven by"] = pd.cut(anomalies["bot_share"], [-0.01, 0.2, 0.8, 1.0],
+                                        labels=["Humans", "Mixed", "Bots"]).astype(str)
+        left, right = st.columns([2, 3])
+
+        with left:
+            table = anomalies.assign(Minute=anomalies["Minute (ET)"].dt.strftime("%H:%M"))
+            st.dataframe(
+                table[["Minute", "wiki", "edit_count", "expected_edits", "z_score", "Driven by"]],
+                hide_index=True, width="stretch", height=320,
+                column_config={
+                    "wiki": "Wiki",
+                    "edit_count": "Edits",
+                    "expected_edits": st.column_config.NumberColumn("Expected", format="%.1f"),
+                    "z_score": st.column_config.NumberColumn("z-score", format="%.1f"),
+                },
+            )
+
+        with right:
+            wiki = st.selectbox("Wiki to inspect", anomalies["wiki"].unique().tolist(),
+                                key="anomaly_wiki")
+            series = query(WIKI_SERIES_SQL, wiki=wiki, anchor=anchor, minutes=anomaly_minutes)
+            series["window_start"] = to_local(series["window_start"])
+            flagged = anomalies[anomalies["wiki"] == wiki]
+            fig = px.line(series, x="window_start", y="edit_count", markers=True,
+                          color_discrete_sequence=[HUMAN_COLOR])
+            fig.add_scatter(x=flagged["Minute (ET)"], y=flagged["edit_count"], mode="markers",
+                            name="Anomaly", marker=dict(color="#E15554", size=14, symbol="x"))
+            fig.update_layout(xaxis_title="Minute (ET)", yaxis_title=f"Edits per minute ({wiki})",
+                              margin=dict(t=10, b=10), height=290)
+            st.plotly_chart(fig, width="stretch", key="anomaly_chart")
 
     # ----- Latest raw events -----
     with st.expander("Latest edits stored by the DB consumer"):
