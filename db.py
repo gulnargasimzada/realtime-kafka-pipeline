@@ -5,6 +5,7 @@ The connection string comes from DATABASE_URL in .env:
 local Docker Postgres during development, Neon after deployment.
 """
 import os
+import time
 
 import psycopg
 from dotenv import load_dotenv
@@ -74,3 +75,11 @@ def create_tables(conn):
     with conn.cursor() as cur:
         cur.execute(CREATE_TABLES_SQL)
     conn.commit()
+def connect_with_retry(wait_seconds=5):
+    """Keep trying until the database is reachable again (e.g. after a Wi-Fi drop)."""
+    while True:
+        try:
+            return get_connection()
+        except psycopg.OperationalError as exc:
+            print(f"Cannot reach the database ({exc}). Retrying in {wait_seconds} s...")
+            time.sleep(wait_seconds)

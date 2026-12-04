@@ -16,7 +16,7 @@ import psycopg
 from confluent_kafka import Consumer, KafkaException
 from dotenv import load_dotenv
 
-from db import create_tables, get_connection
+from db import connect_with_retry, create_tables
 
 load_dotenv()
 
@@ -60,14 +60,14 @@ def insert_batch(conn, rows):
                 cur.executemany(INSERT_SQL, rows)
             conn.commit()
             return conn
-        except psycopg.OperationalError as exc:
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
             print(f"Database connection problem: {exc}. Reconnecting in 5 s...")
             time.sleep(5)
             try:
                 conn.close()
             except Exception:
                 pass
-            conn = get_connection()
+            conn = connect_with_retry()
 
 
 def main():
@@ -83,7 +83,7 @@ def main():
     })
     consumer.subscribe([TOPIC])
 
-    conn = get_connection()
+    conn = connect_with_retry()
     create_tables(conn)
 
     total = 0
